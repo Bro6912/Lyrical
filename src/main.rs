@@ -297,7 +297,10 @@ fn run(quiet: bool) -> Result<()> {
                 }
             }
         }
-        let pace = if window.is_none() && all.iter().all(|s| covered == Some(s.area)) { 250 } else { 33 };
+        // Typewriter's paper rolls at every new line, which needs more frames to look smooth.
+        let at = pos + scenes::LEAD;
+        let rolling = prefs.scene == 10 && song.at(at).0.is_some_and(|l| at - l.start < more::ROLL);
+        let pace = if window.is_none() && all.iter().all(|s| covered == Some(s.area)) { 250 } else if rolling { 16 } else { 33 };
         std::thread::sleep(Duration::from_millis(pace).saturating_sub(frame.elapsed()));
     }
 }

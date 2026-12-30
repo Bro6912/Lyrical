@@ -26,7 +26,7 @@ pub const ABOUT: [&str; NAMES.len()] = [
     "Words are drafted on blue paper and measured as they are sung.",
     "A glowing trace of the sound, with words that jump to it.",
     "Every line is struck onto paper, key by key.",
-    "A real clock whose ticks fill up as the song plays.",
+    "A real clock that lights up second by second.",
     "Fireflies gather to light each word in a night meadow.",
     "Each word is let go in a paper lantern over a lake.",
     "Every word is a scrap of cloth, sewn onto denim.",

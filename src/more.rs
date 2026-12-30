@@ -242,6 +242,14 @@ pub fn pulse(g: &Gfx, f: &Frame) {
     g.text(&f.credit(), Face::Plain, 21.0 * u, 60.0 * u, 50.0 * u, p.text, 0.7);
 }
 
+/// How far the paper has rolled up for a new line, from 0 to 1. Starts and stops gently.
+pub fn roll(since: f64, long: f64) -> f32 {
+    let t = (since / (long * 0.8).clamp(0.05, ROLL)).clamp(0.0, 1.0) as f32;
+    t * t * (3.0 - 2.0 * t)
+}
+/// Seconds the paper takes to roll up.
+pub const ROLL: f64 = 0.6;
+
 /// Lines struck onto paper, with the earlier ones scrolled up above.
 pub fn typewriter(g: &Gfx, f: &Frame) {
     let ((w, h), p) = (g.size(), f.pal);
@@ -254,45 +262,41 @@ pub fn typewriter(g: &Gfx, f: &Frame) {
     let (pw, size) = (1240.0 * u, 56.0 * u);
     let room = pw - 200.0 * u;
     let count = f.song.lines.partition_point(|l| l.start <= f.pos);
-    let struck = |i: usize| -> usize {
-        let n = line.words[i].chars().count();
-        (((f.pos - line.at[i]) / 0.025).clamp(0.0, n as f64)) as usize
-    };
-    let whole = line.words.join(" ");
-    let now = size_for(g, &whole, Face::Type, size, room);
-    let mut typed = String::new();
-    for (i, word) in line.words.iter().enumerate() {
-        let n = struck(i);
-        if n == 0 {
-            break;
-        }
-        if i > 0 {
-            typed.push(' ');
-        }
-        typed.extend(word.chars().take(n));
-    }
+    let now = size_for(g, &line.words.join(" "), Face::Type, size, room);
 
-    // The carriage slides left as the line grows, a little.
-    let done = g.measure(&typed, Face::Type, now).0;
-    let slide = (0.5 - done / room).clamp(-0.5, 0.5) * 150.0 * u;
-    let (x, foot) = ((w - pw) / 2.0 + slide, h * 0.80);
+    // The paper never moves sideways: so much of the screen sliding about is hard to look at.
+    let (x, foot) = ((w - pw) / 2.0, h * 0.80);
     g.bar(x + 14.0 * u, 0.0, pw, foot, BLACK, 0.28);
     g.bar(x, 0.0, pw, foot, [0.955, 0.94, 0.895], 1.0);
     g.bar(x + 62.0 * u, 0.0, 2.0 * u, foot, [0.85, 0.42, 0.40], 0.45);
     let ink = [0.13, 0.12, 0.14];
     let base = foot - 160.0 * u;
+    // How far down the lines still are, from 1 to 0, as the last one makes room for this one.
+    let before = count.checked_sub(2).and_then(|i| f.song.lines.get(i));
+    let low = if before.is_some_and(|l| !l.words.is_empty()) { 1.0 - roll(f.pos - line.start, line.end - line.start) } else { 0.0 };
     let earlier = f.song.lines[..count.saturating_sub(1)].iter().rev().filter(|l| !l.words.is_empty());
     for (n, l) in earlier.take(6).enumerate() {
         let s = l.words.join(" ");
         let size = size_for(g, &s, Face::Type, size, room);
-        g.text(&s, Face::Type, size, x + 100.0 * u, base - (n as f32 + 1.0) * 96.0 * u, ink, 0.62 - n as f32 * 0.07);
+        let up = n as f32 + 1.0 - low;
+        let a = if up < 1.0 { 0.90 - 0.28 * up } else { 0.69 - 0.07 * up };
+        g.text(&s, Face::Type, size, x + 100.0 * u, base - up * 96.0 * u, ink, a);
     }
-    // Every key lands slightly off, as they do.
-    let mut cx = x + 100.0 * u;
-    for (i, c) in typed.chars().enumerate() {
-        let (s, id) = (c.to_string(), i as u32 + count as u32 * 97);
-        g.text(&s, Face::Type, now, cx, base + (dice(id) - 0.5) * 4.0 * u, ink, 0.80 + 0.20 * dice(id + 9));
-        cx += g.measure(&s, Face::Type, now).0;
+    // Letters soak in one after another, and the guide glides along with them.
+    let (mut cx, mut pen) = (x + 100.0 * u, x + 100.0 * u);
+    let gap = g.measure("0", Face::Type, now).0;
+    for (i, word) in line.words.iter().enumerate() {
+        for (n, c) in word.chars().enumerate() {
+            let k = ((f.pos - line.at[i] - n as f64 * 0.025) / 0.16).clamp(0.0, 1.0) as f32;
+            let s = c.to_string();
+            let wide = g.measure(&s, Face::Type, now).0;
+            if k > 0.0 {
+                g.text(&s, Face::Type, now, cx, base + low * 96.0 * u, ink, 0.90 * k);
+            }
+            pen += k * (wide + if n == 0 && i > 0 { gap } else { 0.0 });
+            cx += wide;
+        }
+        cx += gap;
     }
 
     let bar = h * 0.80;
@@ -304,11 +308,11 @@ pub fn typewriter(g: &Gfx, f: &Frame) {
         g.ring(side, bar + 52.0 * u, 50.0 * u, 4.0 * u, mix(p.main, WHITE, 0.2), 0.8);
     }
     // The guide shows where the next letter lands.
-    g.shape(&[(cx - 12.0 * u, bar + 4.0 * u), (cx + 12.0 * u, bar + 4.0 * u), (cx, bar - 20.0 * u)], p.main, 1.0);
+    g.shape(&[(pen - 12.0 * u, bar + 4.0 * u), (pen + 12.0 * u, bar + 4.0 * u), (pen, bar - 20.0 * u)], p.main, 1.0);
     g.text_mid(&f.credit(), Face::Plain, 22.0 * u, w / 2.0, h * 0.945, p.text, 0.8);
 }
 
-/// A wall clock whose ticks fill up as the song plays, with the words beside it.
+/// A wall clock whose second hand lights the marks it passes, with the words beside it.
 pub fn dial(g: &Gfx, f: &Frame) {
     let ((w, h), p) = (g.size(), f.pal);
     let u = h / 1080.0;
@@ -321,17 +325,17 @@ pub fn dial(g: &Gfx, f: &Frame) {
     g.glow(cx, cy, r * 1.7, r * 1.7, p.main, 0.22 + 0.12 * f.level);
     g.disc(cx, cy, r, mix(p.deep, BLACK, 0.35), 0.92);
 
-    let part = if f.song.duration > 0.0 { (f.pos / f.song.duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
+    let now = unsafe { GetLocalTime() };
+    let second = now.wSecond as f32 + now.wMilliseconds as f32 / 1000.0;
     for i in 0..60 {
         let a = i as f32 / 60.0 * TAU;
         let (s, c) = a.sin_cos();
         let big = i % 5 == 0;
         let (from, to) = (r * if big { 0.84 } else { 0.89 }, r * 0.945);
-        let lit = part * 60.0 > i as f32;
+        // The second hand lights each mark as it gets there.
+        let lit = second >= i as f32;
         g.line(cx + s * from, cy - c * from, cx + s * to, cy - c * to, if big { 7.0 } else { 3.5 } * u, if lit { p.main } else { p.text }, if lit { 1.0 } else { 0.25 });
     }
-    let now = unsafe { GetLocalTime() };
-    let second = now.wSecond as f32 + now.wMilliseconds as f32 / 1000.0;
     let minute = now.wMinute as f32 + second / 60.0;
     let hour = (now.wHour % 12) as f32 + minute / 60.0;
     let hand = |turn: f32, long: f32, back: f32, wide: f32, c: Rgb| {
@@ -353,6 +357,12 @@ pub fn dial(g: &Gfx, f: &Frame) {
     }
     if let Some(s) = upcoming(next) {
         g.text(&s, Face::Plain, size_for(g, &s, Face::Plain, 30.0 * u, w * 0.45), left, top + tall + 34.0 * u, p.text, 0.5);
+    }
+    // How far the song is.
+    if f.song.duration > 0.0 {
+        let part = (f.pos / f.song.duration).clamp(0.0, 1.0) as f32;
+        g.bar(left, h * 0.88, w * 0.45, 4.0 * u, p.text, 0.18);
+        g.bar(left, h * 0.88, w * 0.45 * part, 4.0 * u, p.main, 1.0);
     }
     let credit = f.credit();
     g.text(&credit, Face::Plain, size_for(g, &credit, Face::Plain, 22.0 * u, w * 0.45), left, h * 0.90, mix(p.main, WHITE, 0.35), 0.9);
@@ -658,5 +668,47 @@ pub fn patchwork(g: &Gfx, f: &Frame) {
     g.text(&credit, Face::Hand, size_for(g, &credit, Face::Hand, 32.0 * u, width), left, h * 0.875, [0.96, 0.92, 0.83], 0.95);
     if let Some(s) = upcoming(next) {
         g.text(&s, Face::Plain, size_for(g, &s, Face::Plain, 27.0 * u, width), left, h * 0.825, WHITE, 0.55);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{gfx::Tools, palette::Palette, song::Song};
+
+    #[test]
+    fn the_paper_rolls_gently() {
+        assert_eq!((roll(0.0, 6.0), roll(ROLL, 6.0), roll(0.2, 0.2)), (0.0, 1.0, 1.0));
+        assert!((0..60).all(|n| (roll((n + 1) as f64 / 60.0, 6.0) - roll(n as f64 / 60.0, 6.0)).abs() < 0.05));
+    }
+
+    /// Draws Typewriter sixty times a second over a new line and compares the pixels.
+    #[test]
+    fn the_paper_never_moves_sideways() {
+        unsafe { _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        const W: usize = 960;
+        const H: usize = 540;
+        let tools = Tools::new().unwrap();
+        let (sheet, rt) = tools.sheet(W as u32, H as u32).unwrap();
+        let g = Gfx::new(&tools, rt.clone()).unwrap();
+        let song = Song::demo().by_line(0.025);
+        let mut last: Option<Vec<u8>> = None;
+        for n in 0..108 {
+            let pos = 5.8 + n as f64 / 60.0;
+            let f = Frame { song: &song, pos, time: pos as f32, level: 0.5, pal: Palette::default(), cover: None, blur: None, photo: None };
+            let mut px = vec![0u8; W * H * 4];
+            unsafe {
+                rt.BeginDraw();
+                typewriter(&g, &f);
+                rt.EndDraw(None, None).unwrap();
+                sheet.CopyPixels(std::ptr::null(), W as u32 * 4, &mut px).unwrap();
+            }
+            if let Some(old) = &last {
+                // The desk, the edge of the paper and its margin.
+                let still = (0..H * 78 / 100).all(|y| px[y * W * 4..][..215 * 4] == old[y * W * 4..][..215 * 4]);
+                assert!(still, "the paper moved at {pos:.2} s");
+            }
+            last = Some(px);
+        }
     }
 }

@@ -12,8 +12,11 @@ use windows::{
         GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
     },
-    Storage::Streams::{DataReader, IRandomAccessStreamReference},
-    Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx},
+    Storage::Streams::IRandomAccessStreamReference,
+    Win32::System::{
+        Com::{COINIT_MULTITHREADED, CoInitializeEx, IStream},
+        WinRT::CreateStreamOverRandomAccessStream,
+    },
     core::Result,
 };
 
@@ -34,6 +37,8 @@ pub struct State {
     pub serial: u64,
     pub playing: bool,
     pub status: String,
+    /// The player's name, or nothing if Windows only gives a code for it.
+    pub source: String,
     pos: f64,
     since: Instant,
 }
@@ -58,6 +63,7 @@ pub fn start() -> Shared {
         serial: 0,
         playing: false,
         status: "Nothing is playing".into(),
+        source: String::new(),
         pos: 0.0,
         since: Instant::now(),
     }));
@@ -92,6 +98,23 @@ fn playing(s: &Session) -> bool {
     s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|s| s == Status::Playing)
 }
 
+/// A name to show for an app's id, such as `SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify` or `chrome.exe`.
+fn player_name(id: &str) -> String {
+    let (package, app) = id.rsplit_once('!').unwrap_or(("", id));
+    // Many store apps call themselves just "App"; their package says more.
+    let name = if app.eq_ignore_ascii_case("app") { package.split('_').next().unwrap_or_default().rsplit('.').next().unwrap_or_default() } else { app };
+    let name = name.rsplit(['\\', '/']).next().unwrap_or_default();
+    let name = name.strip_suffix(".exe").or(name.strip_suffix(".EXE")).unwrap_or(name);
+    match name.to_lowercase().as_str() {
+        "msedge" => "Microsoft Edge".into(),
+        "vlc" => "VLC".into(),
+        "microsoft.zunemusic" | "zunemusic" => "Media Player".into(),
+        // Firefox, for one, gives a number.
+        n if n.len() > 24 || n.len() >= 12 && n.chars().all(|c| c.is_ascii_hexdigit()) => String::new(),
+        _ => name.chars().take(1).flat_map(char::to_uppercase).chain(name.chars().skip(1)).collect(),
+    }
+}
+
 fn secs(t: TimeSpan) -> f64 {
     t.Duration as f64 / 1e7
 }
@@ -113,14 +136,22 @@ fn now_ticks() -> i64 {
     (unix.as_nanos() / 100) as i64 + 116_444_736_000_000_000
 }
 
+/// Copies the cover out of the player piece by piece, up to 20 MB.
 fn read(r: &IRandomAccessStreamReference) -> Result<Vec<u8>> {
-    let stream = r.OpenReadAsync()?.join()?;
-    let size = stream.Size()?.min(20_000_000) as u32;
-    let reader = DataReader::CreateDataReader(&stream)?;
-    let got = reader.LoadAsync(size)?.join()?;
-    let mut bytes = vec![0; got as usize];
-    reader.ReadBytes(&mut bytes)?;
-    Ok(bytes)
+    const MOST: usize = 20_000_000;
+    let (mut all, mut piece) = (Vec::new(), vec![0u8; 64 * 1024]);
+    unsafe {
+        let source: IStream = CreateStreamOverRandomAccessStream(&r.OpenReadAsync()?.join()?)?;
+        while all.len() < MOST {
+            let mut got = 0;
+            source.Read(piece.as_mut_ptr().cast(), piece.len() as u32, Some(&mut got)).ok()?;
+            if got == 0 {
+                break;
+            }
+            all.extend_from_slice(&piece[..got as usize]);
+        }
+    }
+    Ok(all)
 }
 
 impl Watcher {
@@ -144,6 +175,7 @@ impl Watcher {
                 let mut s = lock(shared);
                 (s.song, s.cover, s.playing) = (Arc::default(), None, false);
                 s.status = "Nothing is playing".into();
+                s.source.clear();
                 s.serial += 1;
             }
             return Ok(());
@@ -178,6 +210,7 @@ impl Watcher {
         if key.0.is_empty() {
             return Ok(());
         }
+        lock(shared).source = session.SourceAppUserModelId().map(|id| player_name(&id.to_string())).unwrap_or_default();
         // Some players change the title first and the length a moment later.
         let duration = secs(t.EndTime()?) - secs(t.StartTime()?);
         let steady = (duration - std::mem::replace(&mut self.length, duration)).abs() < 0.5;
@@ -245,7 +278,7 @@ fn look_up(song: Arc<Song>, shared: Shared) {
 
 #[cfg(test)]
 mod tests {
-    use super::settle;
+    use super::{player_name, settle};
     const S: i64 = 10_000_000;
 
     #[test]
@@ -253,6 +286,16 @@ mod tests {
         // Paused at 32 s for a minute, and the player has not yet reported afresh.
         assert_eq!(settle(Some((30 * S, 100 * S, false)), (30 * S, 100 * S, true), 32.0, 160 * S), 32.0);
         assert_eq!(settle(Some((30 * S, 100 * S, true)), (30 * S, 100 * S, false), 32.0, 102 * S), 32.0);
+    }
+
+    #[test]
+    fn players_have_names() {
+        for (id, name) in [
+            ("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", "Spotify"), ("Spotify.exe", "Spotify"), ("chrome.exe", "Chrome"), ("MSEdge", "Microsoft Edge"),
+            ("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App", "AppleMusicWin"), ("308046B0AF4A39CB", ""), ("", ""),
+        ] {
+            assert_eq!(player_name(id), name);
+        }
     }
 
     #[test]

@@ -1,10 +1,10 @@
-//! The tray icon and its menu, and what each setting does.
+//! The tray icon, and what each setting does.
 
-use crate::{media, scenes, with_app};
+use crate::{scenes, with_app};
 use std::sync::OnceLock;
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         System::{LibraryLoader::GetModuleHandleW, Registry::*},
         UI::{
             Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OPENFILENAMEW},
@@ -12,14 +12,17 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{HSTRING, PCWSTR, PWSTR, Result, w},
+    core::{PCWSTR, PWSTR, Result, w},
 };
 
 const CALL: u32 = WM_APP + 1;
 /// Sent by a second copy of the app, so that this one shows its window.
 pub const OPEN: u32 = WM_APP + 2;
-const WINDOW: usize = 207;
+pub const WINDOW: usize = 207;
 pub const WORDS: usize = 208;
+/// Takes the wallpaper away, or brings it back.
+pub const HOLD: usize = 209;
+pub const RELOAD: usize = 210;
 pub const SCENE: usize = 100;
 pub const EARLIER: usize = 200;
 pub const LATER: usize = 201;
@@ -84,19 +87,32 @@ fn add(hwnd: HWND) {
 const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const NAME: PCWSTR = w!("Lyrical");
 
+/// Opens the list of programs that start with Windows, for as long as `work` takes.
+fn with_startup_list<T>(rights: REG_SAM_FLAGS, work: impl FnOnce(HKEY) -> T) -> Option<T> {
+    let mut list = HKEY::default();
+    unsafe {
+        RegOpenKeyExW(HKEY_CURRENT_USER, RUN, None, rights, &mut list).ok().ok()?;
+        let out = work(list);
+        _ = RegCloseKey(list);
+        Some(out)
+    }
+}
+
 pub fn starts_with_windows() -> bool {
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, NAME, RRF_RT_REG_SZ, None, None, None).is_ok() }
+    with_startup_list(KEY_QUERY_VALUE, |list| unsafe { RegQueryValueExW(list, NAME, None, None, None, None) }.is_ok()).unwrap_or(false)
 }
 
 fn set_startup(on: bool) {
-    unsafe {
-        if !on {
-            _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, NAME);
-        } else if let Ok(exe) = std::env::current_exe() {
-            let v: Vec<u16> = format!("\"{}\" --quiet\0", exe.display()).encode_utf16().collect();
-            _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN, NAME, REG_SZ.0, Some(v.as_ptr().cast()), (v.len() * 2) as u32);
+    // In quotes, as the path may have spaces.
+    let line = std::env::current_exe().map(|exe| format!("\"{}\" --quiet\0", exe.display())).unwrap_or_default();
+    with_startup_list(KEY_SET_VALUE, |list| unsafe {
+        if on && !line.is_empty() {
+            let bytes: Vec<u8> = line.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            _ = RegSetValueExW(list, NAME, None, REG_SZ, Some(&bytes));
+        } else {
+            _ = RegDeleteValueW(list, NAME);
         }
-    }
+    });
 }
 
 fn choose_photo(hwnd: HWND) -> Option<String> {
@@ -115,51 +131,6 @@ fn choose_photo(hwnd: HWND) -> Option<String> {
         let n = path.iter().position(|&c| c == 0).unwrap_or(path.len());
         String::from_utf16_lossy(&path[..n])
     })
-}
-
-fn menu(hwnd: HWND) -> Result<()> {
-    let Some((prefs, title, status)) = with_app(|a| {
-        let s = media::lock(&a.media);
-        (a.prefs.clone(), s.song.title.clone(), s.status.clone())
-    }) else {
-        return Ok(());
-    };
-    unsafe {
-        let m = CreatePopupMenu()?;
-        let item = |flags: MENU_ITEM_FLAGS, id: usize, text: &str| AppendMenuW(m, flags, id, &HSTRING::from(text.replace('&', "&&")));
-        let tick = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
-        let line = || AppendMenuW(m, MF_SEPARATOR, 0, None);
-        item(MF_STRING, WINDOW, "Open Lyrical")?;
-        SetMenuDefaultItem(m, WINDOW as u32, 0)?;
-        line()?;
-        if !title.is_empty() {
-            item(MF_GRAYED, 0, &title.chars().take(48).collect::<String>())?;
-        }
-        item(MF_GRAYED, 0, &status)?;
-        line()?;
-        for (i, name) in scenes::NAMES.iter().enumerate() {
-            item(tick(i == prefs.scene), SCENE + i, name)?;
-        }
-        item(MF_STRING, PHOTO, "Choose photo...")?;
-        line()?;
-        item(MF_STRING, EARLIER, "Lyrics earlier")?;
-        item(MF_STRING, LATER, "Lyrics later")?;
-        item(MF_STRING, RESET, &format!("Reset timing ({:+.2} s)", prefs.offset))?;
-        item(tick(prefs.words), WORDS, "Word by word")?;
-        line()?;
-        item(tick(prefs.pause_fullscreen), PAUSE, "Pause while something is fullscreen")?;
-        item(tick(starts_with_windows()), STARTUP, "Start with Windows")?;
-        item(MF_STRING, QUIT, "Quit Lyrical")?;
-
-        let mut p = POINT::default();
-        GetCursorPos(&mut p)?;
-        // Without this the menu stays open when the user clicks elsewhere.
-        _ = SetForegroundWindow(hwnd);
-        let picked = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, hwnd, None).0 as usize;
-        DestroyMenu(m)?;
-        act(hwnd, picked);
-    }
-    Ok(())
 }
 
 pub fn act(hwnd: HWND, id: usize) {
@@ -184,9 +155,15 @@ pub fn act(hwnd: HWND, id: usize) {
             EARLIER => p.offset += 0.25,
             LATER => p.offset -= 0.25,
             RESET => p.offset = 0.0,
+            HOLD => (a.held, a.rebuild) = (!a.held, true),
+            RELOAD => (a.held, a.rebuild, a.photo_changed) = (false, true, true),
             WORDS => p.words = !p.words,
             PAUSE => p.pause_fullscreen = !p.pause_fullscreen,
-            _ if (SCENE..SCENE + scenes::NAMES.len()).contains(&id) => p.scene = id - SCENE,
+            _ if (SCENE..SCENE + scenes::NAMES.len()).contains(&id) => {
+                p.scene = id - SCENE;
+                // Choosing a scene is a wish to see it.
+                (a.held, a.rebuild) = (false, a.rebuild | a.held);
+            }
             _ => {}
         }
         if let Some(path) = chosen {
@@ -200,7 +177,7 @@ pub fn act(hwnd: HWND, id: usize) {
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         CALL if lp.0 as u32 == WM_LBUTTONUP => _ = with_app(|a| a.open = true),
-        CALL if lp.0 as u32 == WM_RBUTTONUP => _ = menu(hwnd),
+        CALL if lp.0 as u32 == WM_RBUTTONUP => _ = with_app(|a| a.card = true),
         OPEN => _ = with_app(|a| a.open = true),
         WM_DISPLAYCHANGE => _ = with_app(|a| a.rebuild = true),
         _ if Some(&msg) == TASKBAR_CREATED.get() => {

@@ -129,17 +129,30 @@ fn stamp(tag: &str) -> Option<f64> {
     (s.is_finite() && s >= 0.0).then_some(m as f64 * 60.0 + s)
 }
 
+/// Splits a row into the times at its front and the words after them, one letter at a time.
+fn split_row(row: &str) -> (Vec<f64>, &str) {
+    let (mut times, mut opened, mut words) = (Vec::new(), None, 0);
+    for (i, c) in row.char_indices() {
+        match (c, opened) {
+            ('[', None) => opened = Some(i + 1),
+            (']', Some(from)) => {
+                times.extend(stamp(&row[from..i]));
+                (opened, words) = (None, i + 1);
+            }
+            (c, None) if !c.is_whitespace() => break,
+            _ => {}
+        }
+    }
+    (times, row[words..].trim())
+}
+
 /// Reads `[mm:ss.xx] text` rows. A row may carry several stamps.
 pub fn parse_lrc(lrc: &str, duration: f64) -> Vec<Line> {
-    let mut rows: Vec<(f64, &str)> = Vec::new();
-    for row in lrc.lines() {
-        let (mut rest, mut stamps) = (row.trim(), Vec::new());
-        while let Some((tag, after)) = rest.strip_prefix('[').and_then(|r| r.split_once(']')) {
-            stamps.extend(stamp(tag));
-            rest = after.trim_start();
-        }
-        rows.extend(stamps.into_iter().map(|t| (t, rest)));
-    }
+    let mut rows: Vec<(f64, &str)> = lrc
+        .lines()
+        .map(split_row)
+        .flat_map(|(times, words)| times.into_iter().map(move |t| (t, words)))
+        .collect();
     rows.sort_by(|a, b| a.0.total_cmp(&b.0));
     // Lines that follow each other closely show how fast this singer sings.
     let mut paces: Vec<f64> = rows
@@ -167,6 +180,14 @@ mod tests {
         assert_eq!(l.iter().map(|l| l.start).collect::<Vec<_>>(), [2.0, 5.0, 10.5]);
         assert_eq!(l[0].words, ["sample", "words"]);
         assert_eq!((l[0].end, l[2].end), (5.0, 20.0));
+    }
+
+    #[test]
+    fn rows_split_into_times_and_words() {
+        assert_eq!(split_row(" [00:01.00] [01:02.50] sample [live] words "), (vec![1.0, 62.5], "sample [live] words"));
+        assert_eq!(split_row("[ti:Sample]"), (vec![], ""));
+        assert_eq!(split_row("no times"), (vec![], "no times"));
+        assert_eq!(split_row("[00:03.00"), (vec![], "[00:03.00"));
     }
 
     #[test]

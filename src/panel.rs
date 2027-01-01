@@ -35,9 +35,9 @@ use windows::{
 pub const SIZE: (f32, f32) = (1120.0, 760.0);
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
 
-const BACK: Rgb = [0.063, 0.067, 0.082];
-const INK: Rgb = [0.95, 0.95, 0.97];
-const DIM: Rgb = [0.63, 0.65, 0.70];
+pub const BACK: Rgb = [0.063, 0.067, 0.082];
+pub const INK: Rgb = [0.95, 0.95, 0.97];
+pub const DIM: Rgb = [0.63, 0.65, 0.70];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
@@ -46,18 +46,20 @@ pub enum Action {
     Player(Command),
     /// Shows the settings, or the scenes.
     Settings(bool),
+    /// Folds the themes in or out, on the tray's card.
+    Themes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Area {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+pub struct Area {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
 }
 
 impl Area {
-    fn has(&self, (x, y): (f32, f32)) -> bool {
+    pub fn has(&self, (x, y): (f32, f32)) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
     }
 }
@@ -101,19 +103,19 @@ pub struct View<'a> {
 }
 
 /// Collects the things that can be pressed while they are drawn.
-struct Controls<'a, 'b> {
-    g: &'a Gfx<'b>,
-    mouse: Option<(f32, f32)>,
-    focus: Option<usize>,
-    accent: Rgb,
-    raised: Rgb,
-    back: Rgb,
-    hits: Vec<(Area, Action)>,
+pub struct Controls<'a, 'b> {
+    pub g: &'a Gfx<'b>,
+    pub mouse: Option<(f32, f32)>,
+    pub focus: Option<usize>,
+    pub accent: Rgb,
+    pub raised: Rgb,
+    pub back: Rgb,
+    pub hits: Vec<(Area, Action)>,
 }
 
 impl Controls<'_, '_> {
     /// Registers a control and says whether the mouse is on it. Draws the keyboard's focus ring.
-    fn add(&mut self, a: Area, act: Action, round: f32) -> bool {
+    pub fn add(&mut self, a: Area, act: Action, round: f32) -> bool {
         if self.focus == Some(self.hits.len()) {
             self.g.outline(a.x - 4.0, a.y - 4.0, a.w + 8.0, a.h + 8.0, round + 4.0, 2.0, INK, 0.95);
         }
@@ -138,7 +140,7 @@ impl Controls<'_, '_> {
 }
 
 /// Shortens text until it fits.
-fn fit(g: &Gfx, s: &str, face: Face, size: f32, width: f32) -> String {
+pub fn fit(g: &Gfx, s: &str, face: Face, size: f32, width: f32) -> String {
     if g.measure(s, face, size).0 <= width {
         return s.to_owned();
     }
@@ -152,13 +154,13 @@ fn fit(g: &Gfx, s: &str, face: Face, size: f32, width: f32) -> String {
     String::new()
 }
 
-fn clock(s: f64) -> String {
+pub fn clock(s: f64) -> String {
     let s = s.max(0.0) as u32;
     format!("{}:{:02}", s / 60, s % 60)
 }
 
 /// Breaks text into rows no wider than `width`.
-fn rows_of(g: &Gfx, s: &str, face: Face, size: f32, width: f32) -> Vec<String> {
+pub fn rows_of(g: &Gfx, s: &str, face: Face, size: f32, width: f32) -> Vec<String> {
     let mut rows = vec![String::new()];
     for word in s.split(' ') {
         let last = rows.last_mut().unwrap();
@@ -326,6 +328,28 @@ fn gallery(g: &Gfx, v: &View, c: &mut Controls) {
     }
 }
 
+/// Previous, play or pause, and next, around a point. `none` greys them out.
+fn transport(g: &Gfx, c: &mut Controls, none: bool, playing: bool, mx: f32, mid: f32) {
+    let faint = mix(DIM, c.back, 0.6);
+    let tone = |hot: bool| if none { faint } else if hot { INK } else { mix(INK, DIM, 0.5) };
+    for (side, cmd) in [(-1.0, Command::Previous), (1.0, Command::Next)] {
+        let bx = mx + side * 52.0;
+        let hot = c.add(Area { x: bx - 18.0, y: mid - 18.0, w: 36.0, h: 36.0 }, Action::Player(cmd), 18.0);
+        g.shape(&[(bx - side * 7.0, mid - 8.0), (bx + side * 5.0, mid), (bx - side * 7.0, mid + 8.0)], tone(hot), 1.0);
+        g.bar(bx + side * 7.0 - 1.5, mid - 8.0, 3.0, 16.0, tone(hot), 1.0);
+    }
+    let hot = c.add(Area { x: mx - 22.0, y: mid - 22.0, w: 44.0, h: 44.0 }, Action::Player(Command::Toggle), 22.0);
+    let disc = if none { c.raised } else { INK };
+    g.disc(mx, mid, 22.0, if hot { mix(disc, c.accent, 0.35) } else { disc }, 1.0);
+    let mark = if none { DIM } else { c.back };
+    if playing {
+        g.bar(mx - 7.0, mid - 8.0, 5.0, 16.0, mark, 1.0);
+        g.bar(mx + 2.0, mid - 8.0, 5.0, 16.0, mark, 1.0);
+    } else {
+        g.shape(&[(mx - 5.0, mid - 9.0), (mx + 10.0, mid), (mx - 5.0, mid + 9.0)], mark, 1.0);
+    }
+}
+
 fn player(g: &Gfx, v: &View, c: &mut Controls) {
     let (top, mid) = (SIZE.1 - 74.0, SIZE.1 - 37.0);
     g.bar(0.0, top, SIZE.0, 74.0, mix(c.back, [0.0; 3], 0.35), 1.0);
@@ -346,25 +370,7 @@ fn player(g: &Gfx, v: &View, c: &mut Controls) {
     g.text(&fit(g, title, Face::Plain, 15.0, 330.0), Face::Plain, 15.0, 94.0, mid - 21.0, INK, 1.0);
     g.text(&fit(g, artist, Face::Plain, 13.0, 330.0), Face::Plain, 13.0, 94.0, mid + 2.0, DIM, 1.0);
 
-    let mx = SIZE.0 / 2.0;
-    let faint = mix(DIM, c.back, 0.6);
-    let tone = |hot: bool| if none { faint } else if hot { INK } else { mix(INK, DIM, 0.5) };
-    for (side, cmd) in [(-1.0, Command::Previous), (1.0, Command::Next)] {
-        let bx = mx + side * 52.0;
-        let hot = c.add(Area { x: bx - 18.0, y: mid - 18.0, w: 36.0, h: 36.0 }, Action::Player(cmd), 18.0);
-        g.shape(&[(bx - side * 7.0, mid - 8.0), (bx + side * 5.0, mid), (bx - side * 7.0, mid + 8.0)], tone(hot), 1.0);
-        g.bar(bx + side * 7.0 - 1.5, mid - 8.0, 3.0, 16.0, tone(hot), 1.0);
-    }
-    let hot = c.add(Area { x: mx - 22.0, y: mid - 22.0, w: 44.0, h: 44.0 }, Action::Player(Command::Toggle), 22.0);
-    let disc = if none { c.raised } else { INK };
-    g.disc(mx, mid, 22.0, if hot { mix(disc, c.accent, 0.35) } else { disc }, 1.0);
-    let mark = if none { DIM } else { c.back };
-    if v.playing {
-        g.bar(mx - 7.0, mid - 8.0, 5.0, 16.0, mark, 1.0);
-        g.bar(mx + 2.0, mid - 8.0, 5.0, 16.0, mark, 1.0);
-    } else {
-        g.shape(&[(mx - 5.0, mid - 9.0), (mx + 10.0, mid), (mx - 5.0, mid + 9.0)], mark, 1.0);
-    }
+    transport(g, c, none, v.playing, SIZE.0 / 2.0, mid);
 
     let (x, long) = (680.0, v.song.duration);
     let wide = RIGHT - x - 96.0;

@@ -203,8 +203,10 @@ fn slug(s: &str) -> String {
             out.push('_');
         }
     }
-    let out: String = out.trim_end_matches('_').chars().take(18).collect();
-    if out.is_empty() { "song".into() } else { out }
+    let short: String = out.chars().take(18).collect();
+    // Cut where a word ends, the name would keep the line after it.
+    let short = short.trim_end_matches('_');
+    if short.is_empty() { "song".into() } else { short.into() }
 }
 
 fn clock(s: f64) -> String {
@@ -230,7 +232,7 @@ pub fn source(g: &Gfx, f: &Frame) {
 
     // Files on the left. The open one is the song.
     g.bar(x + side, y, 1.5 * u, wh - foot, WHITE, 0.08);
-    let file = format!("{}.rs", slug(&f.song.title));
+    let file = format!("{}.nilu", slug(&f.song.title));
     let art = side - 60.0 * u;
     match f.cover {
         Some(b) => g.cover(b, x + 30.0 * u, y + 30.0 * u, art, art, 1.0),
@@ -659,6 +661,7 @@ mod tests {
     #[test]
     fn slugs() {
         assert_eq!((slug("Sample  Track!"), slug("???")), ("sample_track".into(), "song".into()));
+        assert_eq!(slug("One two three four five"), "one_two_three_four");
     }
 
     #[test]

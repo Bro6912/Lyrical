@@ -1,10 +1,11 @@
 #![windows_subsystem = "windows"]
-//! Lyrical: a free live lyrics wallpaper.
+//! Lyrical: a live lyrics wallpaper.
 //!
 //! `lyrical --shots <folder>` saves a picture of every scene, with sample lines.
 //! `lyrical --quiet` starts in the tray without opening the window.
 //! `lyrical --check` reports what is playing and whether lyrics were found.
 
+mod card;
 mod desktop;
 mod gfx;
 mod lyrics;
@@ -54,6 +55,10 @@ pub struct App {
     /// The windows must be made again: another monitor, or Explorer restarted.
     pub rebuild: bool,
     pub photo_changed: bool,
+    /// The user has put the wallpaper away for now.
+    pub held: bool,
+    /// Show the tray's card.
+    pub card: bool,
     /// Show the app window.
     pub open: bool,
     /// Make the app window again, for a monitor with other scaling.
@@ -187,12 +192,13 @@ fn run(quiet: bool) -> Result<()> {
     let media = media::start();
     let prefs = Prefs::load();
     let mut pics = Pictures { photo: tools.open(&prefs.photo).ok(), ..Default::default() };
-    APP.with(|a| *a.borrow_mut() = Some(App { prefs, media: media.clone(), rebuild: true, photo_changed: false, open: !quiet, reopen: false }));
+    APP.with(|a| *a.borrow_mut() = Some(App { prefs, media: media.clone(), rebuild: true, photo_changed: false, held: false, card: false, open: !quiet, reopen: false }));
     let _tray = tray::Tray::new()?;
 
     let mut meter = meter::Meter::default();
     let mut all: Vec<Screen> = Vec::new();
     let mut window: Option<panel::Panel> = None;
+    let mut card: Option<card::Card> = None;
     let mut startup = tray::starts_with_windows();
     // The song as the scene shows it, and what it was made from.
     let mut shown: Option<(std::sync::Arc<song::Song>, usize, bool, song::Song)> = None;
@@ -211,7 +217,7 @@ fn run(quiet: bool) -> Result<()> {
             }
         }
 
-        let (prefs, rebuild, photo) = with_app(|a| (a.prefs.clone(), std::mem::take(&mut a.rebuild), std::mem::take(&mut a.photo_changed))).unwrap();
+        let (prefs, held, rebuild, photo) = with_app(|a| (a.prefs.clone(), a.held, std::mem::take(&mut a.rebuild), std::mem::take(&mut a.photo_changed))).unwrap();
         if photo {
             pics.photo = tools.open(&prefs.photo).ok();
             all.iter_mut().for_each(|s| s.load(&pics));
@@ -219,7 +225,9 @@ fn run(quiet: bool) -> Result<()> {
         }
         // Explorer takes our windows down with it when it restarts.
         let lost = all.is_empty() || all.iter().any(|s| unsafe { !IsWindow(Some(s.hwnd)).as_bool() });
-        if rebuild || (lost && last_try.is_none_or(|t| t.elapsed() > Duration::from_secs(2))) {
+        if held {
+            all.clear();
+        } else if rebuild || (lost && last_try.is_none_or(|t| t.elapsed() > Duration::from_secs(2))) {
             last_try = Some(Instant::now());
             all.clear();
             all = screens(&tools, &pics);
@@ -238,6 +246,7 @@ fn run(quiet: bool) -> Result<()> {
             pics.set_cover(&tools, cover.as_ref().map(|c| c.as_slice()));
             all.iter_mut().for_each(|s| s.load(&pics));
             window.iter_mut().for_each(|p| p.load(&pics));
+            card.iter_mut().for_each(|c| c.load(&pics));
         }
 
         let level = meter.read() as f32;
@@ -283,7 +292,7 @@ fn run(quiet: bool) -> Result<()> {
                         match a {
                             panel::Action::Menu(id) => tray::act(hwnd, id),
                             // The window has seen to it.
-                            panel::Action::Settings(_) => {}
+                            panel::Action::Settings(_) | panel::Action::Themes => {}
                             panel::Action::Player(c) => media::lock(&media).commands.push(c),
                         }
                         startup = tray::starts_with_windows();
@@ -297,10 +306,49 @@ fn run(quiet: bool) -> Result<()> {
                 }
             }
         }
+        if with_app(|a| std::mem::take(&mut a.card)) == Some(true) {
+            drop(card.take());
+            card = card::Card::open(&tools, &pics).ok();
+        }
+        if let Some(c) = &mut card {
+            let (source, status, playing) = {
+                let s = media::lock(&media);
+                (s.source.clone(), s.status.clone(), s.playing)
+            };
+            let words = match song.at(pos + scenes::LEAD).0 {
+                Some(l) if !l.words.is_empty() => l.words.join(" "),
+                _ if song.title.is_empty() => "Play a song to see its words here".into(),
+                _ if song.lines.is_empty() => status,
+                _ => "♪".into(),
+            };
+            let (cover, blur) = (c.cover.clone(), c.blur.clone());
+            let now = card::Now {
+                song, words: &words, source: &source, playing, pos: pos - prefs.offset, pal: pics.pal, cover: cover.as_ref(), blur: blur.as_ref(), scene: prefs.scene, held,
+            };
+            match c.frame(&now) {
+                Ok(Some(actions)) => {
+                    for a in actions {
+                        match a {
+                            panel::Action::Player(c) => media::lock(&media).commands.push(c),
+                            // The card stays while themes are tried, unless one has to ask for a photo.
+                            panel::Action::Menu(id) => {
+                                let theme = (tray::SCENE..tray::SCENE + scenes::NAMES.len()).contains(&id);
+                                if !theme || id == tray::SCENE + scenes::PHOTO && prefs.photo.is_empty() {
+                                    card = None;
+                                }
+                                tray::act(HWND::default(), id);
+                            }
+                            panel::Action::Settings(_) | panel::Action::Themes => {}
+                        }
+                    }
+                }
+                Ok(None) | Err(_) => card = None,
+            }
+        }
         // Typewriter's paper rolls at every new line, which needs more frames to look smooth.
         let at = pos + scenes::LEAD;
         let rolling = prefs.scene == 10 && song.at(at).0.is_some_and(|l| at - l.start < more::ROLL);
-        let pace = if window.is_none() && all.iter().all(|s| covered == Some(s.area)) { 250 } else if rolling { 16 } else { 33 };
+        let pace = if window.is_none() && card.is_none() && all.iter().all(|s| covered == Some(s.area)) { 100 } else if rolling { 16 } else { 33 };
         std::thread::sleep(Duration::from_millis(pace).saturating_sub(frame.elapsed()));
     }
 }
@@ -335,6 +383,21 @@ fn shots(dir: &str) -> Result<()> {
         unsafe {
             rt.BeginDraw();
             panel::draw(&g, &v, None, focus);
+            rt.EndDraw(None, None)?;
+        }
+        tools.save_png(&sheet, &format!("{dir}\\{name}.png"))?;
+    }
+    for (name, song, open) in [("card", &song, false), ("card-themes", &song, true), ("card-idle", &song::Song::default(), false)] {
+        let (sheet, rt) = tools.sheet(card::WIDE as u32 * 2, card::tall(open) as u32 * 2)?;
+        let g = Gfx::new(&tools, rt.clone())?;
+        let on = name != "card-idle";
+        let now = card::Now {
+            song, words: if on { "Every word lights up when its moment arrives" } else { "Play a song to see its words here" }, source: if on { "Spotify" } else { "" },
+            playing: on, pos: 9.0, pal: Palette::default(), cover: None, blur: None, scene: 15, held: !on,
+        };
+        unsafe {
+            rt.BeginDraw();
+            g.scaled(0.0, 0.0, 2.0, card::WIDE, card::tall(open), || _ = card::draw(&g, &now, open, open.then_some((230.0, 350.0)), None));
             rt.EndDraw(None, None)?;
         }
         tools.save_png(&sheet, &format!("{dir}\\{name}.png"))?;

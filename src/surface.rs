@@ -33,6 +33,23 @@ fn device(kind: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
     Ok(d.unwrap())
 }
 
+/// Has the drawing land in the window's next picture.
+fn aim(swap: &IDXGISwapChain1, draw: &ID2D1DeviceContext) -> Result<()> {
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        ..Default::default()
+    };
+    unsafe {
+        // Under Direct3D 11, buffer 0 is always the one to draw next.
+        let back = draw.CreateBitmapFromDxgiSurface(&swap.GetBuffer::<IDXGISurface>(0)?, Some(&props))?;
+        draw.SetTarget(&back);
+    }
+    Ok(())
+}
+
 impl Surface {
     pub fn new(d2d: &ID2D1Factory1, hwnd: HWND, width: u32, height: u32) -> Result<Self> {
         unsafe {
@@ -52,16 +69,7 @@ impl Surface {
             let swap = gpu.GetAdapter()?.GetParent::<IDXGIFactory2>()?.CreateSwapChainForComposition(&gpu, &desc, None)?;
 
             let draw = d2d.CreateDevice(&gpu)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-            let props = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-                ..Default::default()
-            };
-            // Under Direct3D 11, buffer 0 is always the one to draw next.
-            let back = draw.CreateBitmapFromDxgiSurface(&swap.GetBuffer::<IDXGISurface>(0)?, Some(&props))?;
-            draw.SetTarget(&back);
+            aim(&swap, &draw)?;
 
             let comp: IDCompositionDevice = DCompositionCreateDevice(&gpu)?;
             let target = comp.CreateTargetForHwnd(hwnd, true)?;
@@ -75,6 +83,16 @@ impl Surface {
 
     pub fn width(&self) -> f32 {
         self.width as f32
+    }
+
+    /// Changes the size of the picture. The width given to `new` still counts for `width`.
+    pub fn resize(&self, width: u32, height: u32) -> Result<()> {
+        unsafe {
+            // The old picture has to be let go of first.
+            self.draw.SetTarget(None);
+            self.swap.ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+        }
+        aim(&self.swap, &self.draw)
     }
 
     /// Runs `scene` and shows the result. Fails when the graphics device was lost.

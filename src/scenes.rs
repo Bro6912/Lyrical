@@ -2,16 +2,16 @@
 
 use crate::{
     gfx::{Face, Gfx},
-    more, worlds,
+    more, places, worlds,
     palette::{Palette, Rgb, mix},
     song::{Line, Song},
 };
 use std::f32::consts::TAU;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
-pub const NAMES: [&str; 19] = [
+pub const NAMES: [&str; 22] = [
     "Aurora", "Orbit", "Skyline", "Tide", "Departures", "My photo", "Magnets", "Marquee", "Blueprint", "Pulse", "Typewriter", "Dial",
-    "Fireflies", "Lanterns", "Patchwork", "Stargazer", "Source", "Bard", "Penpal",
+    "Fireflies", "Lanterns", "Patchwork", "Stargazer", "Source", "Campy", "Texty", "Rainy Window", "Arcade", "Cassette",
 ];
 /// A sentence on each, for the window.
 pub const ABOUT: [&str; NAMES.len()] = [
@@ -32,8 +32,11 @@ pub const ABOUT: [&str; NAMES.len()] = [
     "Every word is a scrap of cloth, sewn onto denim.",
     "An open night sky where each word names the next star of a real constellation.",
     "The song as a small Rust program, typed out while its terminal plays it.",
-    "A pixel bard sings by the fire, and the words appear in the box.",
+    "A pixel singer by the fire, whose words drift up over the hills.",
     "Lyrics arrive as messages from two sides, with the next line waiting as a draft.",
+    "Words wiped into a fogged window, with the city lights showing through.",
+    "A small ship blasts each word into light, wave after wave.",
+    "The reels wind through the song while the words are penned on the label.",
 ];
 pub const PHOTO: usize = 5;
 /// Words take a moment to light up, so they start this many seconds early.
@@ -45,8 +48,9 @@ pub fn timed(scene: usize, words: bool, song: &Song) -> Song {
         // Marquee has room for one word only.
         7 => song.clone(),
         _ if words => song.clone(),
-        // Typewriter, Source and Bard type, letter after letter. Stargazer draws from star to star.
-        10 | 15 | 16 | 17 => song.by_line(0.025),
+        // Typewriter, Source and Campy type, letter after letter. Stargazer draws from star to star.
+        // The last three write or shoot word after word.
+        10 | 15 | 16 | 17 | 19..=21 => song.by_line(0.025),
         _ => song.by_line(0.008),
     }
 }
@@ -155,8 +159,11 @@ pub fn draw(scene: usize, g: &Gfx, f: &Frame) {
         14 => more::patchwork(g, f),
         15 => worlds::stargazer(g, f),
         16 => worlds::source(g, f),
-        17 => worlds::bard(g, f),
+        17 => worlds::campy(g, f),
         18 => worlds::penpal(g, f),
+        19 => places::rain(g, f),
+        20 => places::arcade(g, f),
+        21 => places::cassette(g, f),
         _ => aurora(g, f),
     }
 }

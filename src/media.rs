@@ -1,6 +1,9 @@
 //! Follows whatever player Windows' own media controls show, on a thread of its own.
 
-use crate::{lyrics, song::Song};
+use crate::{
+    lyrics::{self, Search, Source},
+    song::Song,
+};
 use std::{
     sync::{Arc, Mutex, MutexGuard},
     thread,
@@ -39,6 +42,10 @@ pub struct State {
     pub status: String,
     /// The player's name, or nothing if Windows only gives a code for it.
     pub source: String,
+    /// Where to look for lyrics. Changing it makes the watcher look again.
+    pub search: Search,
+    /// Where the lyrics on show came from.
+    pub from: Option<Source>,
     pos: f64,
     since: Instant,
 }
@@ -55,7 +62,7 @@ pub fn lock(s: &Shared) -> MutexGuard<'_, State> {
     s.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub fn start() -> Shared {
+pub fn start(search: Search) -> Shared {
     let shared = Arc::new(Mutex::new(State {
         commands: Vec::new(),
         song: Arc::default(),
@@ -64,6 +71,8 @@ pub fn start() -> Shared {
         playing: false,
         status: "Nothing is playing".into(),
         source: String::new(),
+        search,
+        from: None,
         pos: 0.0,
         since: Instant::now(),
     }));
@@ -92,6 +101,7 @@ struct Watcher {
     /// The length at the last look, and how often it has changed during this song.
     length: f64,
     relooks: u32,
+    searched: Search,
 }
 
 fn playing(s: &Session) -> bool {
@@ -173,7 +183,7 @@ impl Watcher {
             if self.key.take().is_some() {
                 self.timeline = None;
                 let mut s = lock(shared);
-                (s.song, s.cover, s.playing) = (Arc::default(), None, false);
+                (s.song, s.cover, s.playing, s.from) = (Arc::default(), None, false, None);
                 s.status = "Nothing is playing".into();
                 s.source.clear();
                 s.serial += 1;
@@ -216,22 +226,25 @@ impl Watcher {
         let steady = (duration - std::mem::replace(&mut self.length, duration)).abs() < 0.5;
         let fresh = self.key.as_ref() != Some(&key);
         let wrong = !fresh && steady && self.relooks < 2 && (duration - lock(shared).song.duration).abs() > 1.5;
-        if fresh || wrong {
-            self.relooks = if fresh { 0 } else { self.relooks + 1 };
+        let search = lock(shared).search.clone();
+        let other = search != self.searched;
+        if fresh || wrong || other {
+            self.searched = search.clone();
+            self.relooks = if fresh { 0 } else { self.relooks + wrong as u32 };
             let song = Song { title: key.0.clone(), artist: key.1.clone(), duration, lines: Vec::new() };
             self.key = Some(key);
             if fresh {
                 self.cover_tries = 0;
             }
             let mut s = lock(shared);
-            s.song = Arc::new(song);
+            (s.song, s.from) = (Arc::new(song), None);
             if fresh {
                 s.cover = None;
             }
             s.status = "Looking for lyrics".into();
             s.serial += 1;
             let (song, shared) = (s.song.clone(), shared.clone());
-            thread::spawn(move || look_up(song, shared));
+            thread::spawn(move || look_up(song, shared, search));
         }
         // Players often publish the cover a moment after the title.
         if self.cover_tries < 8 {
@@ -249,7 +262,7 @@ impl Watcher {
     }
 }
 
-fn look_up(song: Arc<Song>, shared: Shared) {
+fn look_up(song: Arc<Song>, shared: Shared, search: Search) {
     unsafe { _ = CoInitializeEx(None, COINIT_MULTITHREADED) };
     let mut found = Err(String::new());
     for wait in [0, 3, 10] {
@@ -257,7 +270,7 @@ fn look_up(song: Arc<Song>, shared: Shared) {
         if !Arc::ptr_eq(&lock(&shared).song, &song) {
             return; // skipped to another song
         }
-        found = lyrics::find(&song.title, &song.artist, song.duration);
+        found = lyrics::find(&song.title, &song.artist, song.duration, &search);
         if found.is_ok() {
             break;
         }
@@ -267,12 +280,17 @@ fn look_up(song: Arc<Song>, shared: Shared) {
         return;
     }
     s.status = match &found {
-        Ok(l) if l.is_empty() => "No synced lyrics for this song".into(),
-        Ok(_) => "Lyrics synced".into(),
+        Ok(None) => "No synced lyrics for this song".into(),
+        Ok(Some(f)) => format!("{} from {}{}", if f.exact { "Synced words" } else { "Synced lines" }, f.from.name(), match f.latin {
+            Some(0) => ", in English letters",
+            Some(_) => ", partly in English letters",
+            None => "",
+        }),
         Err(e) => format!("Lyrics lookup failed: {e}"),
     };
-    if let Ok(lines) = found {
-        s.song = Arc::new(Song { lines, ..(*song).clone() });
+    if let Ok(Some(f)) = found {
+        s.from = Some(f.from);
+        s.song = Arc::new(Song { lines: f.lines, ..(*song).clone() });
     }
 }
 

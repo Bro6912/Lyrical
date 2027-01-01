@@ -1,9 +1,10 @@
-//! Stargazer, Source, Bard and Penpal.
+//! Stargazer, Source, Campy and Texty.
 
 use crate::{
     gfx::{Face, Gfx},
     more::{size_for, upcoming},
     palette::{Rgb, mix},
+    panel::{fit, rows_of},
     scenes::{BLACK, Frame, WHITE, dice, ease, wrap},
     song::Line,
 };
@@ -375,7 +376,7 @@ const BARD: [&str; 20] = [
 ];
 
 /// An old handheld game: a bard sings by the fire, and the words come up in the box.
-pub fn bard(g: &Gfx, f: &Frame) {
+pub fn campy(g: &Gfx, f: &Frame) {
     let (w, h) = g.size();
     // Drawn on a tiny screen, then blown up, so every block is a true pixel.
     let (pw, ph) = ((w / h * 216.0).round().max(120.0), 216.0);
@@ -384,6 +385,19 @@ pub fn bard(g: &Gfx, f: &Frame) {
         page.paint(|g| camp(g, f, pw, ph));
         g.blit(&page, (0.0, 0.0, pw, ph), (0.0, 0.0, w, h), true);
     }
+}
+
+/// The lines sung before the one at `pos`, newest first, each with its place: 0 is the lowest,
+/// and -1 is still in the box. They move up by one when a new line starts.
+pub fn gone(lines: &[Line], pos: f64) -> Vec<(&Line, f32)> {
+    let count = lines.partition_point(|l| l.start <= pos);
+    let Some(now) = count.checked_sub(1).map(|i| &lines[i]) else { return Vec::new() };
+    let before = &lines[..count - 1];
+    // After a pause the last line has already left the box.
+    let moving = before.last().is_some_and(|l| !l.words.is_empty());
+    let long = (now.end - now.start).clamp(0.05, 0.7);
+    let step = if moving { ease(((pos - now.start) / long).clamp(0.0, 1.0) as f32) } else { 1.0 };
+    before.iter().rev().filter(|l| !l.words.is_empty()).take(4).enumerate().map(|(i, l)| (l, i as f32 - 1.0 + step)).collect()
 }
 
 fn camp(g: &Gfx, f: &Frame, w: f32, h: f32) {
@@ -446,7 +460,7 @@ fn camp(g: &Gfx, f: &Frame, w: f32, h: f32) {
     g.bar(fx - 12.0, fy, 24.0, 3.0, [0.36, 0.21, 0.14], 1.0);
     g.bar(fx - 8.0, fy + 3.0, 16.0, 2.0, [0.25, 0.14, 0.11], 1.0);
 
-    let (line, _) = f.line();
+    let (line, next) = f.line();
     let singing = line.start >= 0.0;
     let bob = if singing && (t * 3.5).fract() < 0.5 { 1.0 } else { 0.0 };
     let (bx, by) = ((w * 0.42).floor(), land + 6.0 - 40.0);
@@ -496,12 +510,33 @@ fn camp(g: &Gfx, f: &Frame, w: f32, h: f32) {
         g.bar(15.0 + i as f32 * 8.0, 27.0, 6.0, 4.0, if (i as f32) < left * 10.0 { warm } else { mix(coal, WHITE, 0.18) }, 1.0);
     }
 
+    // The last three lines float up over the hills, and fade. They start where the words in
+    // the box do, which also keeps them clear of a taskbar at the side.
+    let left = 24.0;
+    let mut foot = h - 76.0;
+    for (i, (l, place)) in gone(&f.song.lines, f.pos).into_iter().enumerate() {
+        let mut rows = rows_of(g, &l.words.join(" "), Face::Pixel, 9.0, bx - 12.0 - left);
+        rows.truncate(2);
+        let tall = rows.len() as f32 * 10.0;
+        if i == 0 {
+            // The newest is still on its way out of the box, and the others make room for it.
+            foot -= place.min(0.0) * (tall + 4.0);
+        }
+        let a = if place < 0.0 { 1.0 + place } else { 1.0 - place / 3.0 } * 0.5;
+        for (n, row) in rows.iter().enumerate().filter(|_| a > 0.02) {
+            let y = (foot - tall).round() + n as f32 * 10.0;
+            g.text(row, Face::Pixel, 9.0, left + 1.0, y + 1.0, coal, a);
+            g.text(row, Face::Pixel, 9.0, left, y, cream, a);
+        }
+        foot -= tall + 4.0;
+    }
+
     // The box, with notched corners.
     let (x, y, bw, bh) = (10.0, h - 66.0, w - 20.0, 58.0);
     g.bar(x + 2.0, y, bw - 4.0, bh, cream, 1.0);
     g.bar(x, y + 2.0, bw, bh - 4.0, cream, 1.0);
     g.bar(x + 2.0, y + 2.0, bw - 4.0, bh - 4.0, coal, 1.0);
-    let name = if f.song.artist.is_empty() { "Bard" } else { &f.song.artist };
+    let name = if f.song.artist.is_empty() { "Campy" } else { &f.song.artist };
     let nw = g.measure(name, Face::Pixel, 10.0).0.min(bw - 40.0).round();
     g.bar(x + 10.0, y - 8.0, nw + 12.0, 15.0, warm, 1.0);
     g.inside(x + 10.0, y - 8.0, nw + 12.0, 15.0, || g.text(name, Face::Pixel, 10.0, x + 16.0, y - 7.0, coal, 1.0));
@@ -510,7 +545,7 @@ fn camp(g: &Gfx, f: &Frame, w: f32, h: f32) {
     let room = bw - 30.0;
     let mut spots = Vec::new();
     let mut size = 16.0;
-    for (try_size, rows) in [(16.0, 2), (13.0, 3), (10.0, 4), (8.0, 5)] {
+    for (try_size, rows) in [(16.0, 1), (13.0, 2), (8.0, 3), (7.0, 4)] {
         size = try_size;
         spots.clear();
         let (mut cx, mut row) = (0.0, 0);
@@ -529,7 +564,11 @@ fn camp(g: &Gfx, f: &Frame, w: f32, h: f32) {
     for ((word, at), (cx, row)) in line.words.iter().zip(&line.at).zip(&spots) {
         let n = ((f.pos - at) / 0.025).max(0.0) as usize;
         let shown: String = word.chars().take(n).collect();
-        g.text(&shown, Face::Pixel, size, x + 14.0 + cx, y + 10.0 + *row as f32 * (size * 1.3).round(), cream, 1.0);
+        g.text(&shown, Face::Pixel, size, x + 14.0 + cx, y + 8.0 + *row as f32 * (size * 1.3).round(), cream, 1.0);
+    }
+    // What comes next waits at the bottom, in grey.
+    if let Some(s) = upcoming(next) {
+        g.text(&fit(g, &s, Face::Pixel, 9.0, bw - 48.0), Face::Pixel, 9.0, x + 14.0, y + bh - 15.0, mix(coal, cream, 0.42), 1.0);
     }
     if line.at.last().is_some_and(|a| f.pos > a + 0.5) && (t * 1.6).fract() < 0.6 {
         for i in 0..4 {
@@ -662,6 +701,20 @@ mod tests {
     fn slugs() {
         assert_eq!((slug("Sample  Track!"), slug("???")), ("sample_track".into(), "song".into()));
         assert_eq!(slug("One two three four five"), "one_two_three_four");
+    }
+
+    #[test]
+    fn sung_lines_move_up_once() {
+        let l = |start: f64, text: &str| Line::new(start, start + 5.0, text);
+        let lines = [l(0.0, "a"), l(5.0, "b"), l(10.0, ""), l(15.0, "c"), l(20.0, "d"), l(25.0, "e")];
+        let at = |pos| gone(&lines, pos).into_iter().map(|(l, p)| (l.words[0].clone(), p)).collect::<Vec<_>>();
+        assert!(at(-1.0).is_empty() && at(2.0).is_empty());
+        assert_eq!(at(5.0), [("a".into(), -1.0)]);
+        assert_eq!(at(9.0), [("a".into(), 0.0)]);
+        // In the pause the last line leaves the box, and stays put when the next one starts.
+        assert_eq!(at(14.0), [("b".into(), 0.0), ("a".into(), 1.0)]);
+        assert_eq!(at(15.0), at(14.0));
+        assert_eq!(at(29.0), [("d".into(), 0.0), ("c".into(), 1.0), ("b".into(), 2.0), ("a".into(), 3.0)]);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 use crate::{
     Pictures,
     gfx::{Face, Gfx, Tools},
+    lyrics::Source,
     media::Command,
     palette::{Palette, Rgb, mix},
     prefs::Prefs,
@@ -39,13 +40,20 @@ pub const BACK: Rgb = [0.063, 0.067, 0.082];
 pub const INK: Rgb = [0.95, 0.95, 0.97];
 pub const DIM: Rgb = [0.63, 0.65, 0.70];
 
+/// What the window shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Page {
+    Scenes,
+    Lyrics,
+    Settings,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     /// Anything the tray menu can do too, by its number there.
     Menu(usize),
     Player(Command),
-    /// Shows the settings, or the scenes.
-    Settings(bool),
+    Page(Page),
     /// Folds the themes in or out, on the tray's card.
     Themes,
 }
@@ -88,9 +96,11 @@ pub struct View<'a> {
     pub pal: Palette,
     pub prefs: &'a Prefs,
     pub startup: bool,
+    /// Where the lyrics on show came from.
+    pub from: Option<Source>,
     /// How far the scenes are scrolled.
     pub scroll: f32,
-    pub settings: bool,
+    pub page: Page,
     /// The scene under the mouse, and when it got there. Its preview moves.
     pub hover: Option<(usize, f32)>,
     /// Scenes that were moving a frame ago, which may have to come to rest.
@@ -136,6 +146,22 @@ impl Controls<'_, '_> {
         self.g.pill(a.x, a.y, a.w, a.h, 13.0, if hot { mix(track, INK, 0.15) } else { track }, 1.0);
         let knob = if on { a.x + a.w - 13.0 } else { a.x + 13.0 };
         self.g.disc(knob, a.y + 13.0, 9.0, if on { self.back } else { INK }, 1.0);
+    }
+
+    /// Two side-by-side choices, one lit. `right` is whether the right one is chosen.
+    /// The unlit half is the button: clicking it sends `act`, which flips the choice.
+    fn choice(&mut self, x: f32, y: f32, w: f32, labels: [&str; 2], right: bool, act: Action) {
+        let (h, half) = (34.0, w / 2.0);
+        self.g.pill(x, y, w, h, 8.0, mix(self.raised, INK, 0.16), 1.0);
+        let unlit = Area { x: if right { x } else { x + half }, y, w: half, h };
+        let hot = self.add(unlit, act, 8.0);
+        let lit = if right { x + half } else { x };
+        self.g.pill(lit + 3.0, y + 3.0, half - 6.0, h - 6.0, 6.0, self.accent, 1.0);
+        for (i, label) in labels.iter().enumerate() {
+            let chosen = (i == 1) == right;
+            let c = if chosen { self.back } else if hot { mix(INK, self.accent, 0.4) } else { INK };
+            self.g.text_mid(label, Face::Plain, 13.0, x + half * i as f32 + half / 2.0, y + h / 2.0, c, 1.0);
+        }
     }
 }
 
@@ -186,11 +212,13 @@ pub fn draw(g: &Gfx, v: &View, mouse: Option<(f32, f32)>, focus: Option<usize>) 
     }
     g.fade(0.0, 0.0, SIZE.0, 441.0, (back, 0.30), (back, 1.0));
     header(g, v, &mut c);
-    if v.settings {
-        settings(g, v, &mut c);
-    } else {
-        stage(g, v, &mut c);
-        gallery(g, v, &mut c);
+    match v.page {
+        Page::Scenes => {
+            stage(g, v, &mut c);
+            gallery(g, v, &mut c);
+        }
+        Page::Lyrics => sources(g, v, &mut c),
+        Page::Settings => settings(g, v, &mut c),
     }
     player(g, v, &mut c);
     c.hits.into_iter().map(|(a, act)| (a.x, a.y, a.w, a.h, act)).collect()
@@ -202,10 +230,10 @@ const RIGHT: f32 = SIZE.0 - EDGE;
 fn header(g: &Gfx, v: &View, c: &mut Controls) {
     g.text("Lyrical", Face::Loud, 24.0, EDGE, 16.0, INK, 1.0);
     let mut x = 150.0;
-    for (name, page) in [("Scenes", false), ("Settings", true)] {
+    for (name, page) in [("Scenes", Page::Scenes), ("Lyrics", Page::Lyrics), ("Settings", Page::Settings)] {
         let w = g.measure(name, Face::Plain, 15.0).0;
-        let hot = c.add(Area { x: x - 10.0, y: 14.0, w: w + 20.0, h: 38.0 }, Action::Settings(page), 6.0);
-        let on = v.settings == page;
+        let hot = c.add(Area { x: x - 10.0, y: 14.0, w: w + 20.0, h: 38.0 }, Action::Page(page), 6.0);
+        let on = v.page == page;
         g.text(name, Face::Plain, 15.0, x, 23.0, if on || hot { INK } else { DIM }, 1.0);
         if on {
             g.pill(x, 47.0, w, 3.0, 1.5, c.accent, 1.0);
@@ -385,30 +413,70 @@ fn player(g: &Gfx, v: &View, c: &mut Controls) {
     }
 }
 
+/// Where lyrics are looked for, first to last.
+fn sources(g: &Gfx, v: &View, c: &mut Controls) {
+    g.text("Lyrics", Face::Loud, 42.0, EDGE - 2.0, 78.0, INK, 1.0);
+    for (i, &(s, on)) in v.prefs.sources.iter().enumerate() {
+        let y = 160.0 + i as f32 * 84.0;
+        let (mid, seen) = (y + 42.0, if on { 1.0 } else { 0.5 });
+        g.bar(EDGE, y, RIGHT - EDGE, 1.0, INK, 0.12);
+        g.text(&(i + 1).to_string(), Face::Plain, 18.0, EDGE, y + 16.0, DIM, seen);
+        g.text(s.name(), Face::Plain, 18.0, EDGE + 32.0, y + 16.0, INK, seen);
+        g.text(&fit(g, s.about(), Face::Plain, 14.0, 560.0), Face::Plain, 14.0, EDGE + 32.0, y + 44.0, DIM, seen);
+        if v.from == Some(s) && on {
+            let x = EDGE + 32.0 + g.measure(s.name(), Face::Plain, 18.0).0 + 14.0;
+            g.pill(x, y + 17.0, 78.0, 22.0, 6.0, c.accent, 1.0);
+            g.text_mid("This song", Face::Plain, 12.0, x + 39.0, y + 28.0, c.back, 1.0);
+        }
+        if s == Source::Mine {
+            let x = RIGHT - 404.0;
+            if v.from == Some(s) {
+                c.button(Area { x: x + 18.0, y: mid - 17.0, w: 84.0, h: 34.0 }, "Remove", Action::Menu(tray::MINE_REMOVE));
+            }
+            c.button(Area { x: x + 110.0, y: mid - 17.0, w: 84.0, h: 34.0 }, "Add file", Action::Menu(tray::MINE_FILE));
+            c.button(Area { x: x + 202.0, y: mid - 17.0, w: 70.0, h: 34.0 }, "Paste", Action::Menu(tray::MINE_PASTE));
+        }
+        if i > 0 {
+            c.button(Area { x: RIGHT - 124.0, y: mid - 17.0, w: 60.0, h: 34.0 }, "Up", Action::Menu(tray::SOURCE_UP + i));
+        }
+        c.switch(RIGHT - 46.0, mid - 13.0, on, Action::Menu(tray::SOURCE + i));
+    }
+    let y = 160.0 + v.prefs.sources.len() as f32 * 84.0;
+    g.bar(EDGE, y, RIGHT - EDGE, 1.0, INK, 0.12);
+    let how = if v.prefs.words {
+        "Searched from the top. Word by word is on, so sources with real word times for the song are preferred."
+    } else {
+        "Searched from the top, until one has the song."
+    };
+    g.text(how, Face::Plain, 14.0, EDGE, y + 18.0, DIM, 1.0);
+}
+
 fn settings(g: &Gfx, v: &View, c: &mut Controls) {
     let file = v.prefs.photo.rsplit(['\\', '/']).next().unwrap_or_default();
     let photo = if file.is_empty() { "Used by the My photo scene. None chosen yet." } else { file };
     g.text("Settings", Face::Loud, 42.0, EDGE - 2.0, 78.0, INK, 1.0);
     let rows = [
         ("Lyric timing", "Move the words if they come too soon or too late."),
-        ("Word by word", "Off, whole lines light up on time. On, each word lights up at an estimated moment."),
+        ("Lyric mode", "Light up whole lines, or each word. Word times are estimated if no source has them."),
+        ("Japanese in English letters", "Shows how the words sound, so you can read along. Asks NetEase for the readings."),
         ("Your photo", photo),
         ("Pause behind fullscreen apps", "Rests while a game or a video fills the screen."),
         ("Start with Windows", "Opens quietly in the tray when you sign in."),
         ("Quit Lyrical", "Closing this window leaves the wallpaper running. This stops it."),
     ];
     for (i, (name, about)) in rows.into_iter().enumerate() {
-        let y = 160.0 + i as f32 * 84.0;
-        let mid = y + 42.0;
+        let y = 146.0 + i as f32 * 76.0;
+        let mid = y + 38.0;
         g.bar(EDGE, y, RIGHT - EDGE, 1.0, INK, 0.12);
-        g.text(name, Face::Plain, 18.0, EDGE, y + 16.0, INK, 1.0);
-        g.text(&fit(g, about, Face::Plain, 14.0, 640.0), Face::Plain, 14.0, EDGE, y + 44.0, DIM, 1.0);
+        g.text(name, Face::Plain, 18.0, EDGE, y + 12.0, INK, 1.0);
+        g.text(&fit(g, about, Face::Plain, 14.0, 640.0), Face::Plain, 14.0, EDGE, y + 40.0, DIM, 1.0);
         match i {
             0 => timing(v, c, RIGHT - 304.0, mid - 17.0),
-            1 => c.switch(RIGHT - 46.0, mid - 13.0, v.prefs.words, Action::Menu(tray::WORDS)),
-            2 => c.button(Area { x: RIGHT - 132.0, y: mid - 17.0, w: 132.0, h: 34.0 }, "Choose photo", Action::Menu(tray::PHOTO)),
-            3 => c.switch(RIGHT - 46.0, mid - 13.0, v.prefs.pause_fullscreen, Action::Menu(tray::PAUSE)),
-            4 => c.switch(RIGHT - 46.0, mid - 13.0, v.startup, Action::Menu(tray::STARTUP)),
+            1 => c.choice(RIGHT - 240.0, mid - 17.0, 240.0, ["Line by line", "Word by word"], v.prefs.words, Action::Menu(tray::WORDS)),
+            2 => c.switch(RIGHT - 46.0, mid - 13.0, v.prefs.latin, Action::Menu(tray::LATIN)),
+            3 => c.button(Area { x: RIGHT - 132.0, y: mid - 17.0, w: 132.0, h: 34.0 }, "Choose photo", Action::Menu(tray::PHOTO)),
+            4 => c.switch(RIGHT - 46.0, mid - 13.0, v.prefs.pause_fullscreen, Action::Menu(tray::PAUSE)),
+            5 => c.switch(RIGHT - 46.0, mid - 13.0, v.startup, Action::Menu(tray::STARTUP)),
             _ => c.button(Area { x: RIGHT - 84.0, y: mid - 17.0, w: 84.0, h: 34.0 }, "Quit", Action::Menu(tray::QUIT)),
         }
     }
@@ -426,7 +494,7 @@ pub struct Panel<'a> {
     focus: Option<usize>,
     scroll: f32,
     aim: f32,
-    settings: bool,
+    page: Page,
     hover: Option<(usize, f32)>,
     moved: [Option<usize>; 2],
     stale: bool,
@@ -479,7 +547,7 @@ impl<'a> Panel<'a> {
             };
             match build() {
                 Ok((surface, g, scale)) => {
-                    let mut p = Panel { hwnd, surface, g, scale, cover: None, blur: None, photo: None, focus: None, scroll: 0.0, aim: 0.0, settings: false, hover: None, moved: [None; 2], stale: true };
+                    let mut p = Panel { hwnd, surface, g, scale, cover: None, blur: None, photo: None, focus: None, scroll: 0.0, aim: 0.0, page: Page::Scenes, hover: None, moved: [None; 2], stale: true };
                     p.load(pics);
                     _ = ShowWindow(hwnd, SW_SHOWNORMAL);
                     p.front();
@@ -526,7 +594,7 @@ impl<'a> Panel<'a> {
         if (self.aim - self.scroll).abs() < 0.5 {
             self.scroll = self.aim;
         }
-        let v = &View { scroll: self.scroll, settings: self.settings, hover: self.hover, moved: self.moved, stale: self.stale, ..*v };
+        let v = &View { scroll: self.scroll, page: self.page, hover: self.hover, moved: self.moved, stale: self.stale, ..*v };
         let to = |(x, y): (f32, f32)| (x / self.scale, y / self.scale);
         let mut hits = Vec::new();
         self.surface.paint(|| {
@@ -534,7 +602,7 @@ impl<'a> Panel<'a> {
             self.g.scaled(0.0, 0.0, k, SIZE.0, SIZE.1, || hits = draw(&self.g, v, input.mouse.map(to), self.focus));
         })?;
 
-        if !self.settings {
+        if self.page == Page::Scenes {
             (self.moved, self.stale) = ([self.hover.map(|o| o.0), Some(v.prefs.scene)], false);
             let on = input.mouse.map(to).and_then(|p| {
                 hits.iter().filter(|h| Area { x: h.0, y: h.1, w: h.2, h: h.3 }.has(p)).find_map(|h| match h.4 {
@@ -575,10 +643,12 @@ impl<'a> Panel<'a> {
             }
         }
         out.retain(|a| {
-            if let Action::Settings(on) = *a {
-                self.settings = on;
+            if let Action::Page(p) = *a {
+                self.page = p;
+                // The gallery has to be drawn afresh on the way back.
+                self.stale = true;
             }
-            !matches!(a, Action::Settings(_))
+            !matches!(a, Action::Page(_))
         });
         Ok(Some(out))
     }
@@ -645,8 +715,8 @@ mod tests {
         let (song, prefs) = (Song::demo(), Prefs { scene: 0, ..Default::default() });
         let shot = |time: f32, hover: Option<(usize, f32)>, moved| {
             let v = View {
-                song: &song, status: "", playing: true, pos: 3.0, time, level: time.fract(), pal: Palette::default(), prefs: &prefs, startup: false,
-                scroll: 0.0, settings: false, hover, moved, stale: false, cover: None, blur: None, photo: None,
+                song: &song, status: "", playing: true, pos: 3.0, time, level: time.fract(), pal: Palette::default(), prefs: &prefs, startup: false, from: None,
+                scroll: 0.0, page: Page::Scenes, hover, moved, stale: false, cover: None, blur: None, photo: None,
             };
             let mut px = vec![0u8; (SIZE.0 * SIZE.1) as usize * 4];
             unsafe {

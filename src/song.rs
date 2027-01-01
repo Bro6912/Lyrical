@@ -5,7 +5,7 @@ pub struct Line {
     pub start: f64,
     pub end: f64,
     pub words: Vec<String>,
-    /// Estimated moment each word is sung.
+    /// The moment each word is sung, estimated unless the source gave it.
     pub at: Vec<f64>,
 }
 
@@ -146,12 +146,48 @@ fn split_row(row: &str) -> (Vec<f64>, &str) {
     (times, row[words..].trim())
 }
 
-/// Reads `[mm:ss.xx] text` rows. A row may carry several stamps.
+/// Takes the `<mm:ss.xx>` stamps out of a row's text. Gives the plain text, and the time of
+/// each word if the row has any. A stamp inside a word does not split it.
+fn split_words(text: &str) -> (String, Option<Vec<f64>>) {
+    let (mut plain, mut times, mut now, mut inside) = (String::new(), Vec::new(), None, false);
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if c == '<'
+            && let Some(end) = rest.find('>')
+            && let Some(t) = stamp(&rest[1..end])
+        {
+            now = Some(t);
+            rest = &rest[end + 1..];
+            continue;
+        }
+        if !c.is_whitespace() && !inside {
+            times.push(now);
+        }
+        inside = !c.is_whitespace();
+        plain.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    let times = times.into_iter().collect::<Option<Vec<f64>>>().filter(|t| !t.is_empty());
+    (plain, times)
+}
+
+/// Whether most rows say when each word is sung.
+pub fn word_timed(lrc: &str) -> bool {
+    let rows: Vec<bool> = lrc.lines().map(|r| split_words(split_row(r).1)).filter(|r| !r.0.trim().is_empty()).map(|r| r.1.is_some()).collect();
+    let timed = rows.iter().filter(|t| **t).count();
+    timed > 0 && timed * 2 > rows.len()
+}
+
+/// Reads `[mm:ss.xx] text` rows. A row may carry several stamps, and
+/// each word a `<mm:ss.xx>` of its own.
 pub fn parse_lrc(lrc: &str, duration: f64) -> Vec<Line> {
-    let mut rows: Vec<(f64, &str)> = lrc
+    let mut rows: Vec<(f64, String, Option<Vec<f64>>)> = lrc
         .lines()
         .map(split_row)
-        .flat_map(|(times, words)| times.into_iter().map(move |t| (t, words)))
+        .flat_map(|(times, words)| {
+            let (plain, at) = split_words(words);
+            times.into_iter().map(move |t| (t, plain.clone(), at.clone()))
+        })
         .collect();
     rows.sort_by(|a, b| a.0.total_cmp(&b.0));
     // Lines that follow each other closely show how fast this singer sings.
@@ -165,7 +201,20 @@ pub fn parse_lrc(lrc: &str, duration: f64) -> Vec<Line> {
     (0..rows.len())
         .map(|i| {
             let end = rows.get(i + 1).map_or(duration.max(rows[i].0 + 5.0), |r| r.0);
-            Line::paced(rows[i].0, end, rows[i].1, pace)
+            let (start, text, at) = &rows[i];
+            let mut line = Line::paced(*start, end, text, pace);
+            // Times that belong to another place in the song are no use here.
+            if let Some(at) = at.as_ref().filter(|at| at.len() == line.at.len() && at[0] > start - 1.0 && at[0] < end) {
+                let mut last = *start;
+                line.at = at
+                    .iter()
+                    .map(|t| {
+                        last = t.max(last);
+                        last
+                    })
+                    .collect();
+            }
+            line
         })
         .collect()
 }
@@ -188,6 +237,24 @@ mod tests {
         assert_eq!(split_row("[ti:Sample]"), (vec![], ""));
         assert_eq!(split_row("no times"), (vec![], "no times"));
         assert_eq!(split_row("[00:03.00"), (vec![], "[00:03.00"));
+    }
+
+    #[test]
+    fn words_keep_their_own_times() {
+        let lrc = "[00:01.00]<00:01.00>one <00:01.50>t<00:01.70>wo <00:03.00>three <00:03.50>\n[00:05.00]plain row here";
+        let l = parse_lrc(lrc, 9.0);
+        assert_eq!((l[0].words.clone(), l[0].at.clone()), (vec!["one".into(), "two".into(), "three".into()], vec![1.0, 1.5, 3.0]));
+        assert_eq!((l[1].words.len(), l[1].at[0]), (3, 5.0));
+        // Never backwards, never from elsewhere in the song, and a plain < stays.
+        assert_eq!(parse_lrc("[00:02.00]<00:02.00>a <00:01.00>b", 9.0)[0].at, [2.0, 2.0]);
+        assert!(parse_lrc("[00:02.00]<00:40.00>a <00:41.00>b", 9.0)[0].at[1] < 9.0);
+        assert_eq!(parse_lrc("[00:02.00]a < b <3", 9.0)[0].words, ["a", "<", "b", "<3"]);
+    }
+
+    #[test]
+    fn knows_word_times_from_line_times() {
+        assert!(word_timed("[00:01.00]<00:01.00>one <00:02.00>two\n[00:03.00]"));
+        assert!(!word_timed("[00:01.00]one two\n[00:03.00]three") && !word_timed(""));
     }
 
     #[test]

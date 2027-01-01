@@ -143,7 +143,12 @@ pub struct Gfx<'a> {
     /// One brush for each colour of glow: making them is slow, moving them is not.
     glows: RefCell<HashMap<[u8; 3], ID2D1RadialGradientBrush>>,
     pages: RefCell<HashMap<(usize, u32, u32), Rc<Page<'a>>>>,
+    /// Numbers that scenes carry from frame to frame, each with the time it was last changed.
+    kept: RefCell<HashMap<usize, (f32, f32)>>,
 }
+
+/// A page used as ink: whatever is drawn with it shows that part of the page.
+pub struct Glass(ID2D1BitmapBrush);
 
 /// A picture kept between frames, drawn on like the screen.
 pub struct Page<'a> {
@@ -175,7 +180,7 @@ impl<'a> Gfx<'a> {
             rt.SetDpi(96.0, 96.0);
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let brush = rt.CreateSolidColorBrush(&color([1.0; 3], 1.0), None)?;
-            Ok(Gfx { tools, rt, brush, texts: RefCell::default(), pretend: Cell::new(None), glows: RefCell::default(), pages: RefCell::default() })
+            Ok(Gfx { tools, rt, brush, texts: RefCell::default(), pretend: Cell::new(None), glows: RefCell::default(), pages: RefCell::default(), kept: RefCell::default() })
         }
     }
 
@@ -203,7 +208,58 @@ impl<'a> Gfx<'a> {
         }
     }
 
+    /// The page as ink, stretched over a `w` by `h` screen.
+    pub fn glass(&self, p: &Page, w: f32, h: f32) -> Option<Glass> {
+        let props = D2D1_BITMAP_BRUSH_PROPERTIES {
+            extendModeX: D2D1_EXTEND_MODE_CLAMP,
+            extendModeY: D2D1_EXTEND_MODE_CLAMP,
+            interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+        };
+        unsafe {
+            let b = p.target.GetBitmap().ok()?;
+            let s = b.GetSize();
+            let brush = self.rt.CreateBitmapBrush(&b, Some(&props), None).ok()?;
+            brush.SetTransform(&Matrix3x2 { M11: w / s.width, M12: 0.0, M21: 0.0, M22: h / s.height, M31: 0.0, M32: 0.0 });
+            Some(Glass(brush))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_glass(&self, c: &Glass, s: &str, face: Face, size: f32, x: f32, y: f32, a: f32) {
+        if let Some(t) = self.lay(s, face, size) {
+            unsafe {
+                c.0.SetOpacity(a);
+                self.rt.DrawTextLayout(v(x, y), &t.layout, &c.0, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn line_glass(&self, c: &Glass, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, a: f32) {
+        unsafe {
+            c.0.SetOpacity(a);
+            self.rt.DrawLine(v(x1, y1), v(x2, y2), &c.0, width, None);
+        }
+    }
+
+    /// A drop, a little taller than wide.
+    pub fn drop_glass(&self, c: &Glass, x: f32, y: f32, r: f32, a: f32) {
+        unsafe {
+            c.0.SetOpacity(a);
+            self.rt.FillEllipse(&D2D1_ELLIPSE { point: v(x, y), radiusX: r, radiusY: r * 1.35 }, &c.0);
+        }
+    }
+
+    /// Moves a number on from where it was: `next` gets the old value and the seconds since.
+    pub fn keep(&self, id: usize, time: f32, next: impl FnOnce(Option<f32>, f32) -> f32) -> f32 {
+        let old = self.kept.borrow().get(&id).copied();
+        let now = next(old.map(|o| o.1), old.map_or(0.0, |o| (time - o.0).clamp(0.0, 0.1)));
+        self.kept.borrow_mut().insert(id, (time, now));
+        now
+    }
+
     pub fn size(&self) -> (f32, f32) {
+
         if let Some(s) = self.pretend.get() {
             return s;
         }

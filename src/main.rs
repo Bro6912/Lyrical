@@ -4,16 +4,20 @@
 //! `lyrical --shots <folder>` saves a picture of every scene, with sample lines.
 //! `lyrical --quiet` starts in the tray without opening the window.
 //! `lyrical --check` reports what is playing and whether lyrics were found.
+//! `lyrical --find <title> <artist> <seconds>` reports which sources have a song.
 
 mod card;
 mod desktop;
 mod gfx;
+mod latin;
 mod lyrics;
 mod media;
 mod meter;
+mod mine;
 mod more;
 mod palette;
 mod panel;
+mod places;
 mod prefs;
 mod scenes;
 mod song;
@@ -55,6 +59,8 @@ pub struct App {
     /// The windows must be made again: another monitor, or Explorer restarted.
     pub rebuild: bool,
     pub photo_changed: bool,
+    /// Goes up when the user's own lyrics change.
+    pub mine: u32,
     /// The user has put the wallpaper away for now.
     pub held: bool,
     /// Show the tray's card.
@@ -189,10 +195,10 @@ fn run(quiet: bool) -> Result<()> {
         RegisterClassW(&class);
     }
     let tools = Tools::new()?;
-    let media = media::start();
     let prefs = Prefs::load();
+    let media = media::start(prefs.search(0));
     let mut pics = Pictures { photo: tools.open(&prefs.photo).ok(), ..Default::default() };
-    APP.with(|a| *a.borrow_mut() = Some(App { prefs, media: media.clone(), rebuild: true, photo_changed: false, held: false, card: false, open: !quiet, reopen: false }));
+    APP.with(|a| *a.borrow_mut() = Some(App { prefs, media: media.clone(), rebuild: true, photo_changed: false, mine: 0, held: false, card: false, open: !quiet, reopen: false }));
     let _tray = tray::Tray::new()?;
 
     let mut meter = meter::Meter::default();
@@ -217,7 +223,7 @@ fn run(quiet: bool) -> Result<()> {
             }
         }
 
-        let (prefs, held, rebuild, photo) = with_app(|a| (a.prefs.clone(), a.held, std::mem::take(&mut a.rebuild), std::mem::take(&mut a.photo_changed))).unwrap();
+        let (prefs, mine, held, rebuild, photo) = with_app(|a| (a.prefs.clone(), a.mine, a.held, std::mem::take(&mut a.rebuild), std::mem::take(&mut a.photo_changed))).unwrap();
         if photo {
             pics.photo = tools.open(&prefs.photo).ok();
             all.iter_mut().for_each(|s| s.load(&pics));
@@ -234,7 +240,11 @@ fn run(quiet: bool) -> Result<()> {
         }
 
         let (song, cover, now, pos) = {
-            let s = media::lock(&media);
+            let mut s = media::lock(&media);
+            let search = prefs.search(mine);
+            if s.search != search {
+                s.search = search;
+            }
             (s.song.clone(), s.cover.clone(), s.serial, s.position() + prefs.offset)
         };
         if !shown.as_ref().is_some_and(|s| std::sync::Arc::ptr_eq(&s.0, &song) && (s.1, s.2) == (prefs.scene, prefs.words)) {
@@ -276,14 +286,14 @@ fn run(quiet: bool) -> Result<()> {
             window.iter().for_each(|p| p.front());
         }
         if let Some(p) = &mut window {
-            let (status, playing) = {
+            let (status, playing, from) = {
                 let s = media::lock(&media);
-                (s.status.clone(), s.playing)
+                (s.status.clone(), s.playing, s.from)
             };
             let (cover, blur, photo) = (p.cover.clone(), p.blur.clone(), p.photo.clone());
             let view = panel::View {
                 song, status: &status, playing, pos: pos - prefs.offset, time: began.elapsed().as_secs_f32(), level, pal: pics.pal,
-                prefs: &prefs, startup, scroll: 0.0, settings: false, hover: None, moved: [None; 2], stale: false, cover: cover.as_ref(), blur: blur.as_ref(), photo: photo.as_ref(),
+                prefs: &prefs, startup, from, scroll: 0.0, page: panel::Page::Scenes, hover: None, moved: [None; 2], stale: false, cover: cover.as_ref(), blur: blur.as_ref(), photo: photo.as_ref(),
             };
             let hwnd = p.hwnd;
             match p.frame(&view) {
@@ -292,7 +302,7 @@ fn run(quiet: bool) -> Result<()> {
                         match a {
                             panel::Action::Menu(id) => tray::act(hwnd, id),
                             // The window has seen to it.
-                            panel::Action::Settings(_) | panel::Action::Themes => {}
+                            panel::Action::Page(_) | panel::Action::Themes => {}
                             panel::Action::Player(c) => media::lock(&media).commands.push(c),
                         }
                         startup = tray::starts_with_windows();
@@ -338,7 +348,7 @@ fn run(quiet: bool) -> Result<()> {
                                 }
                                 tray::act(HWND::default(), id);
                             }
-                            panel::Action::Settings(_) | panel::Action::Themes => {}
+                            panel::Action::Page(_) | panel::Action::Themes => {}
                         }
                     }
                 }
@@ -358,7 +368,7 @@ fn shots(dir: &str) -> Result<()> {
     let tools = Tools::new()?;
     let song = song::Song::demo();
     for (i, name) in scenes::NAMES.iter().enumerate() {
-        for (n, pos) in [2.2, 11.5].into_iter().enumerate() {
+        for (n, pos) in [2.2, 11.5, 20.5].into_iter().enumerate() {
             let (sheet, rt) = tools.sheet(1920, 1080)?;
             let g = Gfx::new(&tools, rt.clone())?;
             let f = scenes::Frame {
@@ -372,13 +382,18 @@ fn shots(dir: &str) -> Result<()> {
             tools.save_png(&sheet, &format!("{dir}\\{}-{n}.png", name.replace(' ', "-").to_lowercase()))?;
         }
     }
-    for (name, song, scene, focus) in [("window", &song, 0, None), ("window-idle", &song::Song::default(), 16, Some(22)), ("window-settings", &song, 0, None)] {
+    for (name, song, scene, focus) in [("window", &song, 0, None), ("window-idle", &song::Song::default(), 16, Some(22)), ("window-settings", &song, 0, None), ("window-lyrics", &song, 0, None)] {
         let (sheet, rt) = tools.sheet(panel::SIZE.0 as u32, panel::SIZE.1 as u32)?;
         let g = Gfx::new(&tools, rt.clone())?;
         let prefs = Prefs { scene, offset: if scene == 0 { 0.5 } else { 0.0 }, ..Default::default() };
         let v = panel::View {
             song, status: if scene == 0 { "Lyrics synced" } else { "Nothing is playing" }, playing: scene == 0, pos: 9.0, time: 33.0, level: 0.4,
-            pal: Palette::default(), prefs: &prefs, startup: false, scroll: if scene == 0 { 0.0 } else { 264.0 }, settings: name == "window-settings", hover: None, moved: [None; 2], stale: false, cover: None, blur: None, photo: None,
+            pal: Palette::default(), prefs: &prefs, startup: false, scroll: if scene == 0 { 0.0 } else { 264.0 }, from: Some(lyrics::Source::Mine),
+            page: match name {
+                "window-settings" => panel::Page::Settings,
+                "window-lyrics" => panel::Page::Lyrics,
+                _ => panel::Page::Scenes,
+            }, hover: None, moved: [None; 2], stale: false, cover: None, blur: None, photo: None,
         };
         unsafe {
             rt.BeginDraw();
@@ -407,7 +422,7 @@ fn shots(dir: &str) -> Result<()> {
 
 /// Says what the app can see, without a window. Prints no lyrics, only how many lines there are.
 fn check() {
-    let media = media::start();
+    let media = media::start(Prefs::load().search(0));
     for _ in 0..40 {
         std::thread::sleep(Duration::from_millis(500));
         if media::lock(&media).song.lines.len() > 0 {
@@ -420,6 +435,19 @@ fn check() {
     println!("status: {}\ntimed lines: {}\nline showing now: {}", s.status, s.song.lines.len(), s.song.at(s.position()).0.is_some());
 }
 
+/// Asks every source for one song. Prints no lyrics, only how many lines and words have times.
+fn find(title: &str, artist: &str, seconds: f64) {
+    for from in lyrics::Source::ALL {
+        let how = lyrics::Search { sources: vec![from], latin: true, ..Default::default() };
+        let said = match lyrics::find(title, artist, seconds, &how) {
+            Ok(Some(f)) => format!("{} lines, {}{}, first at {:.1} s", f.lines.len(), if f.exact { "words timed" } else { "lines timed" }, f.latin.map_or(String::new(), |left| format!(", Japanese in English letters but for {left}")), f.lines.iter().find(|l| !l.words.is_empty()).map_or(0.0, |l| l.start)),
+            Ok(None) => "does not have it".into(),
+            Err(e) => format!("failed: {e}"),
+        };
+        println!("{}: {said}", from.name());
+    }
+}
+
 fn main() {
     unsafe {
         _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -430,6 +458,11 @@ fn main() {
         Some("--shots") => shots(args.get(2).map_or(".", String::as_str)),
         Some("--check") => {
             check();
+            Ok(())
+        }
+        Some("--find") => {
+            let arg = |n: usize| args.get(n).map_or("", String::as_str);
+            find(arg(2), arg(3), arg(4).parse().unwrap_or(0.0));
             Ok(())
         }
         other => run(other == Some("--quiet")),
